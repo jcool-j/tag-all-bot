@@ -1,0 +1,8 @@
+services:
+  tag-all-bot:
+    build: .
+    environment:
+      - BOT_TOKEN=${BOT_TOKEN}
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
