@@ -300,7 +300,25 @@ class Bot:
         elif new["status"] in ("left", "kicked") or (new["status"] == "restricted" and not new.get("is_member")):
             self.db.forget(chat_id, new["user"]["id"])
 
+    def set_commands(self):
+        cmds = [
+            {"command": "all", "description": "תיוג כל החברים"},
+            {"command": "everyone", "description": "תיוג כל החברים"},
+            {"command": "out", "description": "יציאה מרשימת התיוגים"},
+            {"command": "in", "description": "חזרה לרשימת התיוגים"},
+            {"command": "list", "description": "מי מוכר לבוט"},
+            {"command": "stats", "description": "כמה חברים יתויגו"},
+            {"command": "onlyadmins", "description": "רק מנהלים יכולים לתייג"},
+            {"command": "noonlyadmins", "description": "כל חבר יכול לתייג"},
+            {"command": "help", "description": "עזרה"},
+        ]
+        try:
+            self.call("setMyCommands", commands=cmds)
+        except Exception as e:
+            print("setMyCommands error:", e, file=sys.stderr, flush=True)
+
     def run(self):
+        self.set_commands()
         offset = self.db.get_offset()
         print(f"@{self.me['username']} running", flush=True)
         while True:
