@@ -205,6 +205,9 @@ class Bot:
         self.db.learn(chat_id, sender)
         reply = msg.get("reply_to_message") or {}
         self.db.learn(chat_id, reply.get("from"))
+        for ent in (msg.get("entities") or []) + (msg.get("caption_entities") or []):
+            if ent.get("type") == "text_mention":
+                self.db.learn(chat_id, ent.get("user"))
         self.seed_admins(chat_id)
         for u in msg.get("new_chat_members", []):
             self.db.learn(chat_id, u)

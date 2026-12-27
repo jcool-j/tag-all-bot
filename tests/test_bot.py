@@ -97,6 +97,13 @@ class TestRouting(unittest.TestCase):
         self.db.forget(-1, 2)
         self.db.learn(-1, u)
         self.assertEqual(self.db.members(-1), [])
+    def test_learns_text_mention(self):
+        m = self.msg("היי")
+        m["entities"] = [{"type": "text_mention", "offset": 0, "length": 3,
+                          "user": {"id": 5, "first_name": "הילה"}}]
+        self.bot.handle_message(m)
+        ids = [r[0] for r in self.db.members(-1, include_opted_out=True)]
+        self.assertIn(5, ids)
     def test_list_splits(self):
         for i in range(400):
             self.db.learn(-1, {"id": i + 10, "first_name": "חברמספר" + str(i)})
