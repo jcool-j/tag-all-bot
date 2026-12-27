@@ -18,7 +18,7 @@ import urllib.request
 API = "https://api.telegram.org/bot{token}/{method}"
 BATCH = 10
 BATCH_DELAY = 3.5
-MAX_TAG = 100
+MAX_TAG = 500
 COOLDOWN = 180
 MAX_RETRY_WAIT = 60
 
