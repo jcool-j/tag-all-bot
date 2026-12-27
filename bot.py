@@ -10,18 +10,23 @@ import json
 import os
 import sqlite3
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 
 API = "https://api.telegram.org/bot{token}/{method}"
-BATCH = 5
-BATCH_DELAY = 1.2
+BATCH = 10
+BATCH_DELAY = 3.5
+MAX_TAG = 100
+COOLDOWN = 180
+MAX_RETRY_WAIT = 60
 
 
 class DB:
     def __init__(self, path):
-        self.conn = sqlite3.connect(path)
+        self.conn = sqlite3.connect(path, check_same_thread=False)
+        self.lock = threading.Lock()
         self.conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS members(
@@ -30,6 +35,7 @@ class DB:
               first_name TEXT NOT NULL DEFAULT '',
               username TEXT,
               opted_out INTEGER NOT NULL DEFAULT 0,
+              present INTEGER NOT NULL DEFAULT 1,
               PRIMARY KEY(chat_id, user_id));
             CREATE TABLE IF NOT EXISTS settings(
               chat_id INTEGER PRIMARY KEY,
@@ -37,26 +43,39 @@ class DB:
             CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT);
             """
         )
+        cols = [r[1] for r in self.conn.execute("PRAGMA table_info(members)")]
+        if "present" not in cols:
+            self.conn.execute("ALTER TABLE members ADD COLUMN present INTEGER NOT NULL DEFAULT 1")
         self.conn.commit()
 
     def learn(self, chat_id, user):
         if not user or user.get("is_bot"):
             return
+        with self.lock:
+            self._learn(chat_id, user)
+
+    def _learn(self, chat_id, user):
         self.conn.execute(
             """INSERT INTO members(chat_id,user_id,first_name,username)
                VALUES(?,?,?,?)
                ON CONFLICT(chat_id,user_id) DO UPDATE SET
-                 first_name=excluded.first_name, username=excluded.username""",
+                 first_name=excluded.first_name, username=excluded.username, present=1""",
             (chat_id, user["id"], user.get("first_name", ""), user.get("username")),
         )
         self.conn.commit()
 
     def forget(self, chat_id, user_id):
-        self.conn.execute("DELETE FROM members WHERE chat_id=? AND user_id=?", (chat_id, user_id))
-        self.conn.commit()
+        # Keep the row (and its opt-out flag); just mark absent.
+        with self.lock:
+            self.conn.execute("UPDATE members SET present=0 WHERE chat_id=? AND user_id=?", (chat_id, user_id))
+            self.conn.commit()
 
     def set_opt_out(self, chat_id, user, out):
         self.learn(chat_id, user)
+        with self.lock:
+            self._set_opt_out(chat_id, user, out)
+
+    def _set_opt_out(self, chat_id, user, out):
         self.conn.execute(
             "UPDATE members SET opted_out=? WHERE chat_id=? AND user_id=?",
             (1 if out else 0, chat_id, user["id"]),
@@ -64,10 +83,14 @@ class DB:
         self.conn.commit()
 
     def members(self, chat_id, include_opted_out=False):
-        q = "SELECT user_id, first_name, username FROM members WHERE chat_id=?"
+        q = "SELECT user_id, first_name, username FROM members WHERE chat_id=? AND present=1"
         if not include_opted_out:
             q += " AND opted_out=0"
         return self.conn.execute(q + " ORDER BY first_name", (chat_id,)).fetchall()
+
+    def is_opted_out(self, chat_id, user_id):
+        row = self.conn.execute("SELECT opted_out FROM members WHERE chat_id=? AND user_id=?", (chat_id, user_id)).fetchone()
+        return bool(row and row[0])
 
     def admins_only(self, chat_id):
         row = self.conn.execute("SELECT admins_only FROM settings WHERE chat_id=?", (chat_id,)).fetchone()
@@ -106,13 +129,29 @@ def batches(items, size=BATCH):
         yield items[i:i + size]
 
 
+class _RetryAfter(Exception):
+    def __init__(self, wait):
+        self.wait = wait
+
+
 class Bot:
     def __init__(self, token, db):
         self.token = token
         self.db = db
         self.me = self.call("getMe")
+        self.last_tag = {}
+        self.seeded = set()
 
     def call(self, method, **params):
+        for attempt in range(3):
+            try:
+                return self._call_once(method, **params)
+            except _RetryAfter as e:
+                if attempt == 2:
+                    raise RuntimeError(f"{method}: rate limited")
+                time.sleep(min(e.wait, MAX_RETRY_WAIT) + 1)
+
+    def _call_once(self, method, **params):
         req = urllib.request.Request(
             API.format(token=self.token, method=method),
             data=json.dumps(params).encode(),
@@ -124,9 +163,7 @@ class Bot:
         except urllib.error.HTTPError as e:
             data = json.load(e)
             if e.code == 429:
-                wait = data.get("parameters", {}).get("retry_after", 5)
-                time.sleep(wait + 1)
-                return self.call(method, **params)
+                raise _RetryAfter(data.get("parameters", {}).get("retry_after", 5))
             raise RuntimeError(f"{method}: {data.get('description')}")
         if not data.get("ok"):
             raise RuntimeError(f"{method}: {data.get('description')}")
@@ -146,6 +183,16 @@ class Bot:
         except RuntimeError:
             return False
 
+    def seed_admins(self, chat_id):
+        if chat_id in self.seeded:
+            return
+        self.seeded.add(chat_id)
+        try:
+            for m in self.call("getChatAdministrators", chat_id=chat_id):
+                self.db.learn(chat_id, m.get("user"))
+        except Exception:
+            pass
+
     def handle_message(self, msg):
         chat = msg["chat"]
         if chat["type"] not in ("group", "supergroup"):
@@ -156,6 +203,9 @@ class Bot:
         chat_id = chat["id"]
         sender = msg.get("from")
         self.db.learn(chat_id, sender)
+        reply = msg.get("reply_to_message") or {}
+        self.db.learn(chat_id, reply.get("from"))
+        self.seed_admins(chat_id)
         for u in msg.get("new_chat_members", []):
             self.db.learn(chat_id, u)
         if msg.get("left_chat_member"):
@@ -163,29 +213,43 @@ class Bot:
         text = (msg.get("text") or "").strip()
         if not text:
             return
-        cmd = text.split()[0].split("@")[0].lower()
-        arg = text[len(text.split()[0]):].strip()
-        if cmd in ("/all", "/everyone") or text.startswith(("@all", "@everyone")):
-            if text.startswith("@"):
-                arg = text.split(None, 1)[1] if len(text.split(None, 1)) > 1 else ""
+        first = text.split()[0]
+        cmd = first.split("@")[0].lower()
+        arg = text[len(first):].strip()
+        if cmd in ("/all", "/everyone") or first.lower() in ("@all", "@everyone"):
+            if not sender:
+                return
             self.tag_all(chat_id, sender, arg, msg["message_id"])
-        elif cmd == "/out":
+        elif cmd == "/out" and sender:
             self.db.set_opt_out(chat_id, sender, True)
             self.send(chat_id, "בסדר, לא תתויג יותר. לחזרה: <code>/in</code>", msg["message_id"])
-        elif cmd == "/in":
+        elif cmd == "/in" and sender:
             self.db.set_opt_out(chat_id, sender, False)
             self.send(chat_id, "חזרת לרשימת התיוגים.", msg["message_id"])
         elif cmd == "/list":
             rows = self.db.members(chat_id, include_opted_out=True)
-            names = ", ".join(html.escape(r[1] or str(r[0])) for r in rows) or "עוד אין חברים מוכרים"
-            self.send(chat_id, f"מוכרים לי {len(rows)} חברים:\n{names}", msg["message_id"])
+            names = [html.escape(r[1] or str(r[0])) for r in rows] or ["עוד אין חברים מוכרים"]
+            chunks, cur = [], f"מוכרים לי {len(rows)} חברים:\n"
+            for n in names:
+                if len(cur) + len(n) + 2 > 3900:
+                    chunks.append(cur.rstrip(", "))
+                    cur = ""
+                cur += n + ", "
+            chunks.append(cur.rstrip(", "))
+            for i, c in enumerate(chunks):
+                self.send(chat_id, c, msg["message_id"] if i == 0 else None)
         elif cmd == "/stats":
             rows = self.db.members(chat_id)
-            self.send(chat_id, f"יתיוגו כרגע {len(rows)} חברים.", msg["message_id"])
-        elif cmd == "/onlyadmins" and self.is_admin(chat_id, sender["id"]):
+            known = len(self.db.members(chat_id, include_opted_out=True))
+            try:
+                total = self.call("getChatMemberCount", chat_id=chat_id)
+                self.send(chat_id, f"יודע על {known} מתוך {total} חברים; יתיוגו כרגע {len(rows)}.", msg["message_id"])
+            except Exception:
+                self.send(chat_id, f"יתיוגו כרגע {len(rows)} חברים.", msg["message_id"])
+        elif cmd == "/onlyadmins" and sender and self.is_admin(chat_id, sender["id"]):
             self.db.set_admins_only(chat_id, True)
             self.send(chat_id, "מעכשיו רק מנהלים יכולים לתייג את כולם.", msg["message_id"])
-        elif cmd == "/noonlyadmins" and self.is_admin(chat_id, sender["id"]):
+        elif cmd == "/noonlyadmins" and sender and self.is_admin(chat_id, sender["id"]):
             self.db.set_admins_only(chat_id, False)
             self.send(chat_id, "מעכשיו כל חבר יכול לתייג את כולם.", msg["message_id"])
         elif cmd in ("/start", "/help"):
@@ -195,27 +259,45 @@ class Bot:
                       msg["message_id"])
 
     def tag_all(self, chat_id, sender, arg, reply_to):
+        if not sender:
+            return
         if self.db.admins_only(chat_id) and not self.is_admin(chat_id, sender["id"]):
             self.send(chat_id, "רק מנהלים יכולים לתייג את כולם בקבוצה הזאת.", reply_to)
             return
-        rows = [r for r in self.db.members(chat_id) if r[0] != sender["id"]]
+        now = time.time()
+        wait = COOLDOWN - (now - self.last_tag.get(chat_id, 0))
+        if wait > 0:
+            self.send(chat_id, f"רגע, תיוג נוסף בעוד {int(wait) + 1} שניות.", reply_to)
+            return
+        rows = [r for r in self.db.members(chat_id) if r[0] != sender["id"]][:MAX_TAG]
         if not rows:
             self.send(chat_id, "עוד לא מוכרים לי חברים. תנו לי קצת זמן ללמוד מהודעות והצטרפויות.", reply_to)
             return
+        self.last_tag[chat_id] = now
+        threading.Thread(target=self._send_tags, args=(chat_id, rows, arg, reply_to), daemon=True).start()
+
+    def _send_tags(self, chat_id, rows, arg, reply_to):
         first = True
         for batch in batches(rows):
-            tags = " ".join(mention(*r) for r in batch)
-            text = (html.escape(arg) + "\n" + tags) if arg and first else tags
-            self.send(chat_id, text, reply_to if first else None)
-            first = False
+            live = [r for r in batch if not self.db.is_opted_out(chat_id, r[0])]
+            if live:
+                tags = " ".join(mention(*r) for r in live)
+                text = (html.escape(arg) + "\n" + tags) if arg and first else tags
+                try:
+                    self.send(chat_id, text, reply_to if first else None)
+                except Exception as e:
+                    print("tag error:", e, file=sys.stderr, flush=True)
+                    return
+                first = False
             time.sleep(BATCH_DELAY)
 
     def handle_chat_member(self, upd):
         chat_id = upd["chat"]["id"]
         new = upd["new_chat_member"]
-        if new["status"] in ("member", "administrator", "creator", "restricted"):
+        if new["status"] in ("member", "administrator", "creator") or (
+                new["status"] == "restricted" and new.get("is_member")):
             self.db.learn(chat_id, new["user"])
-        elif new["status"] in ("left", "kicked"):
+        elif new["status"] in ("left", "kicked") or (new["status"] == "restricted" and not new.get("is_member")):
             self.db.forget(chat_id, new["user"]["id"])
 
     def run(self):
@@ -245,7 +327,9 @@ def main():
     token = os.environ.get("BOT_TOKEN")
     if not token:
         sys.exit("Set BOT_TOKEN environment variable")
-    Bot(token, DB(os.environ.get("DB_PATH", "tag-all.db"))).run()
+    db_path = os.environ.get("DB_PATH", "tag-all.db")
+    os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
+    Bot(token, DB(db_path)).run()
 
 
 if __name__ == "__main__":

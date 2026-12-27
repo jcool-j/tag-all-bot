@@ -4,7 +4,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from bot import DB, batches, mention
+from bot import DB, Bot, batches, mention
 
 
 class TestDB(unittest.TestCase):
@@ -51,7 +51,58 @@ class TestHelpers(unittest.TestCase):
         self.assertIn("&lt;b&gt;", mention(1, "<b>", None))
 
     def test_batches(self):
-        self.assertEqual([len(b) for b in batches(list(range(12)))], [5, 5, 2])
+        self.assertEqual([len(b) for b in batches(list(range(12)))], [10, 2])
+
+
+class FakeBot(Bot):
+    def __init__(self, db, admin=True):
+        self.db = db; self.sent = []; self.me = {"username": "demo"}
+        self.last_tag = {}; self.seeded = set(); self.admin = admin
+    def call(self, method, **params):
+        if method == "getChatMember":
+            return {"status": "administrator" if self.admin else "member"}
+        if method == "getChatAdministrators":
+            return []
+        if method == "getChatMemberCount":
+            return 10
+        return {}
+    def send(self, chat_id, text, reply_to=None):
+        self.sent.append(text)
+
+
+class TestRouting(unittest.TestCase):
+    def setUp(self):
+        self.db = DB(tempfile.mktemp(suffix=".db"))
+        self.bot = FakeBot(self.db)
+        self.bot._send_tags = lambda c, r, a, rp: self.bot.sent.append("TAGGED:" + ",".join(str(x[0]) for x in r))
+    def msg(self, text, sender={"id": 1, "first_name": "אבי"}):
+        m = {"chat": {"id": -1, "type": "supergroup"}, "text": text, "message_id": 1}
+        if sender: m["from"] = sender
+        return m
+    def test_alligator_does_not_tag(self):
+        self.db.learn(-1, {"id": 2, "first_name": "בני"})
+        self.bot.handle_message(self.msg("@alligator היי"))
+        self.assertEqual(self.bot.sent, [])
+    def test_channel_message_no_sender(self):
+        self.bot.handle_message(self.msg("/all", sender=None))
+        self.assertEqual(self.bot.sent, [])
+    def test_non_admin_blocked(self):
+        self.bot.admin = False
+        self.db.learn(-1, {"id": 2, "first_name": "בני"})
+        self.bot.handle_message(self.msg("/all"))
+        self.assertIn("רק מנהלים", self.bot.sent[0])
+    def test_opt_out_survives_leave_and_return(self):
+        u = {"id": 2, "first_name": "בני"}
+        self.db.set_opt_out(-1, u, True)
+        self.db.forget(-1, 2)
+        self.db.learn(-1, u)
+        self.assertEqual(self.db.members(-1), [])
+    def test_list_splits(self):
+        for i in range(400):
+            self.db.learn(-1, {"id": i + 10, "first_name": "חברמספר" + str(i)})
+        self.bot.handle_message(self.msg("/list"))
+        self.assertGreater(len(self.bot.sent), 1)
+        self.assertTrue(all(len(t) <= 4096 for t in self.bot.sent))
 
 
 if __name__ == "__main__":
